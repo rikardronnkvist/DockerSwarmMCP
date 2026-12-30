@@ -204,7 +204,10 @@ export function registerServiceLogs(server: McpServer): void {
           `swarm_service_logs bytes: service=${args.service} bytes=${data.length} truncated=${truncated}`,
         );
 
-        const text = redactText(demuxDockerStream(data), known);
+        const decoded = demuxDockerStream(data);
+        // The last line may end in the middle of a secret, which would not be recognised
+        const complete = truncated ? decoded.slice(0, decoded.lastIndexOf('\n') + 1) : decoded;
+        const text = redactText(complete, known);
         logger.debug(
           `swarm_service_logs decoded: service=${args.service} textLength=${text.length}`,
         );
@@ -217,7 +220,7 @@ export function registerServiceLogs(server: McpServer): void {
           content: [
             {
               type: 'text' as const,
-              text: text || `(no logs found for service "${args.service}")${suffix}`,
+              text: (text || `(no logs found for service "${args.service}")`) + suffix,
             },
           ],
         };

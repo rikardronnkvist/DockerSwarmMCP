@@ -66,6 +66,7 @@ function looksLikeToken(value: string): boolean {
   if (/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value)) return true; // UUID
   if (/^[a-z]{4}(-[a-z]{4}){3}$/.test(value)) return true; // Apple app-specific password
   if (/\$(apr1|2[aby]|5|6)\$|\{SHA\}/.test(value)) return true; // htpasswd hash
+  if (/(^|,)[^:,]+:[^:,]*:[0-9a-f]{32}(,|$)/i.test(value)) return true; // htdigest entry
   if (value.startsWith('/') || !/^[\w+/=.~-]{20,}$/.test(value)) return false;
   if (!/\d/.test(value)) return false;
   return (/[a-z]/.test(value) && /[A-Z]/.test(value)) || /^[a-z0-9]{24,}$/i.test(value);
@@ -97,6 +98,19 @@ function secretUrlParts(value: string): string[] {
 /** Generated token in running text. Stricter than looksLikeToken, to spare IDs and digests. */
 function isTokenInText(word: string): boolean {
   return /[a-z]/.test(word) && /[A-Z]/.test(word) && /\d.*\d/.test(word);
+}
+
+/**
+ * Base64 with + or /, which also matches file and URL paths. Random text switches
+ * between lower case, upper case and digits far more often than words do.
+ */
+function isBase64InText(word: string): boolean {
+  if (!/[+/]/.test(word) || word.startsWith('/') || !isTokenInText(word)) return false;
+  const kind = (c = '') => (/[a-z]/.test(c) ? 'a' : /[A-Z]/.test(c) ? 'A' : /\d/.test(c) ? '0' : '');
+  const pairs = [...word]
+    .map((c, i) => [kind(c), kind(word[i + 1])])
+    .filter(([a, b]) => a && b);
+  return pairs.filter(([a, b]) => a !== b).length / pairs.length >= 0.35;
 }
 
 function isBasicCredential(value: string): boolean {
@@ -150,16 +164,21 @@ export async function loadKnownSecrets(): Promise<string[]> {
 function redactAssignments(text: string): string {
   const assignment = /([\w.-]{1,80})=/g;
   const valueAt = /"(?:[^"\\]|\\.)*"|'[^']*'|\S+/y;
+  const untilDouble = /(?:[^"\\]|\\.)+/y;
+  const untilSingle = /[^']+/y;
   let out = '';
   let last = 0;
   for (let m = assignment.exec(text); m; m = assignment.exec(text)) {
     const name = m[1] ?? '';
     if (!isSensitiveName(name)) continue;
-    valueAt.lastIndex = assignment.lastIndex;
-    const value = valueAt.exec(text)?.[0];
+    // "--password=a b": the quotes surround the whole assignment
+    const quote = text[m.index - 1];
+    const pattern = quote === '"' ? untilDouble : quote === "'" ? untilSingle : valueAt;
+    pattern.lastIndex = assignment.lastIndex;
+    const value = pattern.exec(text)?.[0];
     if (!value || isHarmless(name, value)) continue;
     out += text.slice(last, assignment.lastIndex) + MASK;
-    last = assignment.lastIndex = valueAt.lastIndex;
+    last = assignment.lastIndex = pattern.lastIndex;
   }
   return out + text.slice(last);
 }
@@ -175,6 +194,13 @@ export function redactText(text: string, known: readonly string[] = []): string 
       MASK,
     )
     .replace(/\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]*/g, MASK) // JWT
+    // Digest credentials are a comma-separated list
+    .replace(
+      /\b(Digest)\s+[\w-]+=(?:\\?"[^"\\]*\\?"|[^\s,"]+)(?:\s{0,8},\s{0,8}[\w-]+=(?:\\?"[^"\\]*\\?"|[^\s,"]+))*/gi,
+      `$1 ${MASK}`,
+    )
+    // htdigest entry, user:realm:hash
+    .replace(/([^\s:,"']{1,64}:[^:,"'\n]{1,64}:)[0-9a-f]{32}(?![\w-])/gi, `$1${MASK}`)
     .replace(
       /\b(authorization\W{1,5})(?:(?:basic|bearer|digest|token)\s+)?[^\s"']+/gi,
       `$1${MASK}`,
@@ -184,11 +210,11 @@ export function redactText(text: string, known: readonly string[] = []): string 
       isBasicCredential(value) ? `${scheme} ${MASK}` : all,
     )
     .replace(/\b([a-z][a-z0-9+.-]{1,20}:\/\/)[^\s/"']*@/gi, `$1${MASK}@`)
-    // Tokens in URL paths, e.g. ping and webhook URLs
+    // Tokens in URL paths and query values, e.g. ping and webhook URLs
     .replace(/\b[a-z][a-z0-9+.-]{1,20}:\/\/[^\s"'<>]+/gi, url =>
       url
-        .split(/([/?#])/)
-        .map(part => (looksLikeToken(part) ? MASK : part))
+        .split(/([/?#&=;])/)
+        .map(part => (looksLikeToken(decode(part)) ? MASK : part))
         .join(''),
     )
     // --password value
@@ -205,6 +231,10 @@ export function redactText(text: string, known: readonly string[] = []): string 
     .replace(/"([\w.-]{1,80})"(\s*:\s*)"((?:[^"\\]|\\.)*)"/g, (all, name, sep, value) =>
       isSensitiveName(name) && !isHarmless(name, value) ? `"${name}"${sep}"${MASK}"` : all,
     )
+    // "name": 1234
+    .replace(/"([\w.-]{1,80})"(\s*:\s*)-?\d[\d.eE+-]*/g, (all, name, sep) =>
+      isSensitiveName(name) ? `"${name}"${sep}"${MASK}"` : all,
+    )
     // name: value on its own line (YAML, HTTP headers)
     .replace(/^([ \t-]*["']?)([\w.-]{1,80})(["']?:[ \t]+)(\S.*)$/gm, (all, pre, name, sep, value) =>
       isSensitiveName(name) && !isHarmless(name, value) && !/^[[{]/.test(value)
@@ -212,9 +242,23 @@ export function redactText(text: string, known: readonly string[] = []): string 
         : all,
     );
 
-  return redactAssignments(out).replace(/[\w-]{20,}/g, word =>
-    isTokenInText(word) ? MASK : word,
-  );
+  return redactAssignments(out)
+    // Base64 first, or a long run between separators would hide the rest of the token
+    .replace(/[\w+/-]{20,}={0,2}/g, word => (isBase64InText(word) ? MASK : word))
+    .replace(/[\w-]{20,}/g, word => (isTokenInText(word) ? MASK : word));
+}
+
+/** Redact a command's arguments one by one, so values keep their boundaries. */
+export function redactArgs(args: readonly string[], known: readonly string[] = []): string[] {
+  return args.map((arg, i) => {
+    const option = /^--?([\w.-]+)$/.exec(args[i - 1] ?? '')?.[1];
+    if (option && isSensitiveName(option)) return MASK;
+    const [name, value] = splitEnv(arg);
+    if (value && /^[\w.-]+$/.test(name) && isSensitiveName(name) && !isHarmless(name, value)) {
+      return `${name}=${MASK}`;
+    }
+    return redactText(arg, known);
+  });
 }
 
 function redactValue(name: string, value: string, known: readonly string[]): string {
@@ -245,6 +289,10 @@ export function redactEnv(
  */
 export function redactDeep(value: unknown, known: readonly string[] = [], key = ''): unknown {
   if (typeof value === 'string') return redactValue(key, value, known);
+  if (typeof value === 'number') {
+    const text = String(value);
+    return redactValue(key, text, known) === text ? value : MASK;
+  }
   if (Array.isArray(value)) return value.map(v => redactDeep(v, known, key));
   if (value && typeof value === 'object') {
     return Object.fromEntries(
