@@ -97,6 +97,8 @@ test('digest, base64, URL query and numeric secrets', () => {
     [`{"h":"Digest username=\\"alice\\", response=\\"${hash}\\""}`, `{"h":"Digest ${MASK}`],
     [`bob:${'r'.repeat(300)}:${hash}`, `bob:${'r'.repeat(300)}:${MASK}`],
     ['https://x/?id=abcdefgh123ijkl/MNOPQRST456UVWX/yzabcd789ef=&ok=1', `https://x/?id=${MASK}&ok=1`],
+    [`https://x/?client=web#/reset/${UUID}`, `https://x/?client=web#/reset/${MASK}`],
+    [`https://x/#/a?id=${UUID}`, `https://x/#/a?id=${MASK}`],
     [`bob:Bob's realm, north:${hash}`, `bob:Bob's realm, north:${MASK}`],
     [`GET https://x/?id=${hash}&ok=1`, `GET https://x/?id=${MASK}&ok=1`],
     ['got Ab9Cd8Ef7G+Hi6Jk5Lm4N/Op3Qrs2Tuv ok', `got ${MASK} ok`],
