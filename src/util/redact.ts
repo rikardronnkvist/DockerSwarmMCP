@@ -71,14 +71,36 @@ function looksLikeToken(value: string): boolean {
   return (/[a-z]/.test(value) && /[A-Z]/.test(value)) || /^[a-z0-9]{24,}$/i.test(value);
 }
 
+function decode(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
 /** Secret parts of a value that should otherwise stay readable, e.g. a URL. */
 function secretUrlParts(value: string): string[] {
-  const match = /^[a-z][a-z0-9+.-]*:\/\/(?:([^\s/]*)@)?[^\s/]*([^\s?#]*)/i.exec(value);
+  const match = /^[a-z][a-z0-9+.-]*:\/\/(?:([^\s/]*)@)?[^\s/?#]*([^\s?#]*)(?:\?([^\s#]*))?/i.exec(value);
   if (!match) return [];
-  const [, userInfo = '', path = ''] = match;
+  const [, userInfo = '', path = '', query = ''] = match;
   const colon = userInfo.indexOf(':');
   const password = colon === -1 ? userInfo : userInfo.slice(colon + 1);
-  return [password, ...path.split('/').filter(looksLikeToken)].filter(Boolean);
+  const params = query.split('&').flatMap(param => {
+    const [name, val] = splitEnv(param);
+    if (neverMask.has(name.toLowerCase()) || isHarmless(name, val)) return [];
+    return isSensitiveName(name) || looksLikeToken(val) ? [val] : [];
+  });
+  return [password, ...path.split('/').filter(looksLikeToken), ...params].filter(Boolean);
+}
+
+/** Generated token in running text. Stricter than looksLikeToken, to spare IDs and digests. */
+function isTokenInText(word: string): boolean {
+  return /[a-z]/.test(word) && /[A-Z]/.test(word) && /\d.*\d/.test(word);
+}
+
+function isBasicCredential(value: string): boolean {
+  return Buffer.from(value, 'base64').toString('utf8').includes(':');
 }
 
 function splitEnv(entry: string): [string, string] {
@@ -92,8 +114,8 @@ export function secretsFromEnv(env: readonly string[]): string[] {
   for (const entry of env) {
     const [name, value] = splitEnv(entry);
     if (neverMask.has(name.toLowerCase()) || isHarmless(name, value)) continue;
-    const secrets =
-      isSensitiveName(name) || looksLikeToken(value) ? [value] : secretUrlParts(value);
+    const secrets = secretUrlParts(value).flatMap(part => [part, decode(part)]);
+    if (isSensitiveName(name) || looksLikeToken(value)) secrets.push(value);
     for (const secret of secrets) {
       // Short or plain-word values ("teslamate") would also mask ordinary text
       if (secret.length < 8 || (/^[a-z]+$/i.test(secret) && secret.length < 16)) continue;
@@ -153,8 +175,32 @@ export function redactText(text: string, known: readonly string[] = []): string 
       MASK,
     )
     .replace(/\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]*/g, MASK) // JWT
-    .replace(/\b(Bearer|Basic)\s+(?=\S*\d)[\w.~+/=-]{8,}/gi, `$1 ${MASK}`)
+    .replace(
+      /\b(authorization\W{1,5})(?:(?:basic|bearer|digest|token)\s+)?[^\s"']+/gi,
+      `$1${MASK}`,
+    )
+    .replace(/\b(Bearer)\s+(?:(?=\S*\d)[\w.~+/=-]{8,}|[\w.~+/=-]{16,})/gi, `$1 ${MASK}`)
+    .replace(/\b(Basic)\s+([\w+/=-]{4,})/gi, (all, scheme, value) =>
+      isBasicCredential(value) ? `${scheme} ${MASK}` : all,
+    )
     .replace(/\b([a-z][a-z0-9+.-]{1,20}:\/\/)[^\s/"']*@/gi, `$1${MASK}@`)
+    // Tokens in URL paths, e.g. ping and webhook URLs
+    .replace(/\b[a-z][a-z0-9+.-]{1,20}:\/\/[^\s"'<>]+/gi, url =>
+      url
+        .split(/([/?#])/)
+        .map(part => (looksLikeToken(part) ? MASK : part))
+        .join(''),
+    )
+    // --password value
+    .replace(
+      /(^|\s)(--?)([\w.-]{1,80})([ \t]+)("(?:[^"\\]|\\.)*"|'[^']*'|\S+)/g,
+      (all, pre, dashes, name, sep) =>
+        isSensitiveName(name) ? `${pre}${dashes}${name}${sep}${MASK}` : all,
+    )
+    // NAME=value on its own line (env output); the value may contain spaces
+    .replace(/^((?:export )?)([A-Z][A-Z0-9_]{0,80})=(.+)$/gm, (all, pre, name, value) =>
+      isSensitiveName(name) && !isHarmless(name, value) ? `${pre}${name}=${MASK}` : all,
+    )
     // "name": "value"
     .replace(/"([\w.-]{1,80})"(\s*:\s*)"((?:[^"\\]|\\.)*)"/g, (all, name, sep, value) =>
       isSensitiveName(name) && !isHarmless(name, value) ? `"${name}"${sep}"${MASK}"` : all,
@@ -166,7 +212,9 @@ export function redactText(text: string, known: readonly string[] = []): string 
         : all,
     );
 
-  return redactAssignments(out);
+  return redactAssignments(out).replace(/[\w-]{20,}/g, word =>
+    isTokenInText(word) ? MASK : word,
+  );
 }
 
 function redactValue(name: string, value: string, known: readonly string[]): string {
@@ -192,17 +240,19 @@ export function redactEnv(
 /**
  * Redact every string in a JSON-like structure, using the nearest key as its name.
  * Only the last part of a dotted key counts, so a Traefik router called
- * "my-token-app" does not hide its own routing labels.
+ * "my-token-app" does not hide its own routing labels. The REDACT_*_NAMES
+ * overrides also match the full key.
  */
 export function redactDeep(value: unknown, known: readonly string[] = [], key = ''): unknown {
   if (typeof value === 'string') return redactValue(key, value, known);
   if (Array.isArray(value)) return value.map(v => redactDeep(v, known, key));
   if (value && typeof value === 'object') {
     return Object.fromEntries(
-      Object.entries(value).map(([k, v]) => [
-        k,
-        redactDeep(v, known, k.slice(k.lastIndexOf('.') + 1)),
-      ]),
+      Object.entries(value).map(([k, v]) => {
+        const full = k.toLowerCase();
+        const overridden = alwaysMask.has(full) || neverMask.has(full);
+        return [k, redactDeep(v, known, overridden ? k : k.slice(k.lastIndexOf('.') + 1))];
+      }),
     );
   }
   return value;

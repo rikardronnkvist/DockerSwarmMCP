@@ -420,7 +420,7 @@ When binding to `0.0.0.0` for remote clients, set `MCP_ALLOWED_HOSTS` to include
 Output from `swarm_inspect_service`, `swarm_service_logs`, `traefik_read_config` and `swarm_exec_container` is redacted before it leaves the server. Names are kept and values are replaced with `[REDACTED]`:
 
 - values with a sensitive name (`*_PASSWORD`, `*_SECRET`, `*_TOKEN`, `*_KEY`, `OIDC_CLIENT_ID`, ...)
-- values that look like generated tokens, and credentials or tokens inside URLs
+- values that look like generated tokens, and credentials or tokens inside URLs (in free text, lowercase IDs and digests are kept readable)
 - any secret found in a service's environment, wherever it shows up in logs, command output or Traefik config
 
 Tune it with `REDACT_EXTRA_NAMES` and `REDACT_IGNORE_NAMES`. There is no switch to turn it off.
