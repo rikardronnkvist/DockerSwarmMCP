@@ -90,7 +90,7 @@ function secretUrlParts(value: string): string[] {
   const params = query.split('&').flatMap(param => {
     const [name, val] = splitEnv(param);
     if (neverMask.has(name.toLowerCase()) || isHarmless(name, val)) return [];
-    return isSensitiveName(name) || looksLikeToken(val) ? [val] : [];
+    return isSensitiveName(name) || looksLikeToken(decode(val)) ? [val] : [];
   });
   return [password, ...path.split('/').filter(looksLikeToken), ...params].filter(Boolean);
 }
@@ -183,6 +183,23 @@ function redactAssignments(text: string): string {
   return out + text.slice(last);
 }
 
+/** Mask token-shaped path segments and query values in a URL. */
+function redactUrlTokens(url: string): string {
+  const mask = (part: string) => (looksLikeToken(decode(part)) ? MASK : part);
+  const start = url.indexOf('?');
+  const path = (start === -1 ? url : url.slice(0, start)).split(/([/#])/).map(mask).join('');
+  if (start === -1) return path;
+  const query = url
+    .slice(start + 1)
+    .split(/([&;#])/)
+    .map(param => {
+      const eq = param.indexOf('=');
+      return param.slice(0, eq + 1) + mask(param.slice(eq + 1));
+    })
+    .join('');
+  return `${path}?${query}`;
+}
+
 /** Redact free text such as logs and command output. */
 export function redactText(text: string, known: readonly string[] = []): string {
   let out = text;
@@ -200,7 +217,7 @@ export function redactText(text: string, known: readonly string[] = []): string 
       `$1 ${MASK}`,
     )
     // htdigest entry, user:realm:hash
-    .replace(/([^\s:,"']{1,64}:[^:\n]{0,128}:)[0-9a-f]{32}(?![\w-])/gi, `$1${MASK}`)
+    .replace(/([^\s:,"']{1,64}:[^:\n]*:)[0-9a-f]{32}(?![\w-])/gi, `$1${MASK}`)
     .replace(
       /\b(authorization\W{1,5})(?:(?:basic|bearer|digest|token)\s+)?[^\s"']+/gi,
       `$1${MASK}`,
@@ -211,12 +228,7 @@ export function redactText(text: string, known: readonly string[] = []): string 
     )
     .replace(/\b([a-z][a-z0-9+.-]{1,20}:\/\/)[^\s/"']*@/gi, `$1${MASK}@`)
     // Tokens in URL paths and query values, e.g. ping and webhook URLs
-    .replace(/\b[a-z][a-z0-9+.-]{1,20}:\/\/[^\s"'<>]+/gi, url =>
-      url
-        .split(/([/?#&=;])/)
-        .map(part => (looksLikeToken(decode(part)) ? MASK : part))
-        .join(''),
-    )
+    .replace(/\b[a-z][a-z0-9+.-]{1,20}:\/\/[^\s"'<>]+/gi, redactUrlTokens)
     // --password value
     .replace(
       /(^|\s)(--?)([\w.-]{1,80})([ \t]+)("(?:[^"\\]|\\.)*"|'[^']*'|\S+)/g,
@@ -251,8 +263,13 @@ export function redactText(text: string, known: readonly string[] = []): string 
 /** Redact a command's arguments one by one, so values keep their boundaries. */
 export function redactArgs(args: readonly string[], known: readonly string[] = []): string[] {
   return args.map((arg, i) => {
-    const option = /^--?([\w.-]+)$/.exec(args[i - 1] ?? '')?.[1];
-    if (option && isSensitiveName(option)) return MASK;
+    // The value may be two arguments: --token Bearer <token>
+    const hasScheme = /^(bearer|basic|digest)$/i.test(args[i - 1] ?? '');
+    const isValueOf = (candidate = '') => {
+      const option = /^--?([\w.-]+)$/.exec(candidate)?.[1];
+      return option !== undefined && isSensitiveName(option);
+    };
+    if (isValueOf(args[i - 1]) || (hasScheme && isValueOf(args[i - 2]))) return MASK;
     const [name, value] = splitEnv(arg);
     if (value && /^[\w.-]+$/.test(name) && isSensitiveName(name) && !isHarmless(name, value)) {
       return `${name}=${MASK}`;
