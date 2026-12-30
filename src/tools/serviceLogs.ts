@@ -131,7 +131,7 @@ function normaliseLogText(text: string): string {
  */
 function demuxDockerStream(buf: Buffer): string {
   if (buf.length < 8) {
-    return normaliseLogText(buf.toString('utf8'));
+    return buf.toString('utf8');
   }
 
   const lines: string[] = [];
@@ -140,12 +140,13 @@ function demuxDockerStream(buf: Buffer): string {
   while (offset < buf.length) {
     // Need at least 8 bytes for the header
     if (offset + 8 > buf.length) {
-      return normaliseLogText(buf.toString('utf8'));
+      if (offset > 0) break; // Header cut off by the size limit
+      return buf.toString('utf8');
     }
 
     const streamType = buf[offset];
     if (streamType !== 1 && streamType !== 2 && streamType !== 3) {
-      return normaliseLogText(buf.toString('utf8'));
+      return buf.toString('utf8');
     }
 
     const size = buf.readUInt32BE(offset + 4);
@@ -164,7 +165,7 @@ function demuxDockerStream(buf: Buffer): string {
     offset += size;
   }
 
-  return normaliseLogText(lines.join(''));
+  return lines.join('');
 }
 
 export function registerServiceLogs(server: McpServer): void {
@@ -205,9 +206,9 @@ export function registerServiceLogs(server: McpServer): void {
         );
 
         const decoded = demuxDockerStream(data);
-        // The last line may end in the middle of a secret, which would not be recognised
+        // An incomplete last line may end in the middle of a secret, which would not be recognised
         const complete = truncated ? decoded.slice(0, decoded.lastIndexOf('\n') + 1) : decoded;
-        const text = redactText(complete, known);
+        const text = redactText(normaliseLogText(complete), known);
         logger.debug(
           `swarm_service_logs decoded: service=${args.service} textLength=${text.length}`,
         );
