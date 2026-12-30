@@ -92,7 +92,10 @@ test('digest, base64, URL query and numeric secrets', () => {
   const hash = '0123456789abcdef'.repeat(2);
   const cases: Array<[string, string]> = [
     ['login "--password=ab cd" x', `login "--password=${MASK}" x`],
-    [`req Authorization: Digest username="alice", realm="a b", response="${hash}" 200`, `req Authorization: ${MASK} 200`],
+    [`req Authorization: Digest username="alice", realm="a b", response="${hash}" 200`, `req Authorization: ${MASK}`],
+    [`req: Authorization: Digest username = "alice", realm="a\\"b", response="${hash}"`, `req: Authorization: ${MASK}`],
+    [`{"h":"Digest username=\\"alice\\", response=\\"${hash}\\""}`, `{"h":"Digest ${MASK}`],
+    [`bob:Bob's realm, north:${hash}`, `bob:Bob's realm, north:${MASK}`],
     [`GET https://x/?id=${hash}&ok=1`, `GET https://x/?id=${MASK}&ok=1`],
     ['got Ab9Cd8Ef7G+Hi6Jk5Lm4N/Op3Qrs2Tuv ok', `got ${MASK} ok`],
     [`- bob:my realm:${hash}`, `- bob:my realm:${MASK}`],
@@ -164,6 +167,9 @@ test('tools return no secrets end to end', async () => {
       const line = `${'x'.repeat(99)}\n`;
       // The 1 MB limit falls inside the secret
       res.end(frame(`${line.repeat(9_999)}${'y'.repeat(82)} ${SECRET}\n`));
+    } else if (url.startsWith('/services/edge/logs')) {
+      // The 1 MB limit falls right after a complete line
+      res.end(Buffer.concat([frame(`${'z'.repeat(999_991)}\n`), frame('next\n')]));
     } else if (url.startsWith('/services/app')) json(service);
     else if (url.startsWith('/services')) json([service]);
     else if (url.startsWith('/api/')) json({ m: { x: SECRET } });
@@ -194,7 +200,7 @@ test('tools return no secrets end to end', async () => {
       ['swarm_inspect_service', { service: 'app' }],
       ['swarm_service_logs', { service: 'app' }],
       ['traefik_read_config', {}],
-      ['swarm_exec_container', { containerIdOrName: 'c1', command: ['echo', SECRET, containerSecret] }],
+      ['swarm_exec_container', { containerIdOrName: 'c1', command: ['echo', SECRET, containerSecret, 'Bearer', 'abc123def456', '--oauth2-bearer', 'abcdefghijklmnopqrst'] }],
     ] as const) {
       const result = await client.callTool({ name, arguments: args });
       const text = JSON.stringify(result);
@@ -214,6 +220,11 @@ test('tools return no secrets end to end', async () => {
     );
     assert.ok(big.includes('Output truncated'));
     assert.ok(!big.includes('yyy'), 'incomplete last line is dropped');
+    const edge = JSON.stringify(
+      await client.callTool({ name: 'swarm_service_logs', arguments: { service: 'edge' } }),
+    );
+    assert.ok(edge.includes('z'.repeat(999_991)), 'complete last line is kept');
+    assert.ok(edge.includes('Output truncated') && !edge.includes('next'));
     await client.close();
   } finally {
     process.stderr.write = write;
@@ -223,4 +234,5 @@ test('tools return no secrets end to end', async () => {
   const log = stderr.join('');
   assert.ok(log.includes('exec_container_command running'), 'command is logged');
   assert.ok(!log.includes(SECRET) && !log.includes(containerSecret), 'server log');
+  assert.ok(!log.includes('abc123def456') && !log.includes('abcdefghijklmnopqrst'), 'bearer');
 });

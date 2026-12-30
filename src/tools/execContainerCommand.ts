@@ -83,7 +83,8 @@ export function registerExecContainerCommand(server: McpServer): void {
         }
 
         // Log only after the container's own secrets are known
-        const commandLine = formatCommandLine(redactArgs(args.command, known));
+        // Per argument first to keep value boundaries, then as a line for pairs like "Bearer <token>"
+        const commandLine = redactText(formatCommandLine(redactArgs(args.command, known)), known);
 
         logger.debug(
           `exec_container_command request: container=${args.containerIdOrName} command=${commandLine}`,

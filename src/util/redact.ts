@@ -20,7 +20,7 @@ const SENSITIVE_SUBSTRINGS = [
 
 /** Matched as a whole word, so KEY matches API_KEY but not KEYCLOAK_HOST. */
 const SENSITIVE_WORDS = new Set([
-  'pass', 'pwd', 'pw', 'key', 'keys', 'pin', 'salt', 'dsn', 'jwt', 'cookie', 'authorization',
+  'pass', 'pwd', 'pw', 'key', 'keys', 'pin', 'salt', 'dsn', 'jwt', 'cookie', 'bearer', 'authorization',
 ]);
 
 function nameList(variable: string): Set<string> {
@@ -66,7 +66,7 @@ function looksLikeToken(value: string): boolean {
   if (/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value)) return true; // UUID
   if (/^[a-z]{4}(-[a-z]{4}){3}$/.test(value)) return true; // Apple app-specific password
   if (/\$(apr1|2[aby]|5|6)\$|\{SHA\}/.test(value)) return true; // htpasswd hash
-  if (/(^|,)[^:,]+:[^:,]*:[0-9a-f]{32}(,|$)/i.test(value)) return true; // htdigest entry
+  if (/(^|,)[^:,]+:[^:]*:[0-9a-f]{32}(,|$)/i.test(value)) return true; // htdigest entry
   if (value.startsWith('/') || !/^[\w+/=.~-]{20,}$/.test(value)) return false;
   if (!/\d/.test(value)) return false;
   return (/[a-z]/.test(value) && /[A-Z]/.test(value)) || /^[a-z0-9]{24,}$/i.test(value);
@@ -194,13 +194,13 @@ export function redactText(text: string, known: readonly string[] = []): string 
       MASK,
     )
     .replace(/\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]*/g, MASK) // JWT
-    // Digest credentials are a comma-separated list
+    // Digest credentials are a list of parameters with several quoting styles: mask the whole line
     .replace(
-      /\b(Digest)\s+[\w-]+=(?:\\?"[^"\\]*\\?"|[^\s,"]+)(?:\s{0,8},\s{0,8}[\w-]+=(?:\\?"[^"\\]*\\?"|[^\s,"]+))*/gi,
+      /\b(Digest)\s+(?=(?:username\*?|userhash|realm|nonce|uri|response|algorithm|opaque|qop|cnonce|nc)\s{0,8}=).*/gi,
       `$1 ${MASK}`,
     )
     // htdigest entry, user:realm:hash
-    .replace(/([^\s:,"']{1,64}:[^:,"'\n]{1,64}:)[0-9a-f]{32}(?![\w-])/gi, `$1${MASK}`)
+    .replace(/([^\s:,"']{1,64}:[^:\n]{0,128}:)[0-9a-f]{32}(?![\w-])/gi, `$1${MASK}`)
     .replace(
       /\b(authorization\W{1,5})(?:(?:basic|bearer|digest|token)\s+)?[^\s"']+/gi,
       `$1${MASK}`,
