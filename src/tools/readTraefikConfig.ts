@@ -6,6 +6,7 @@
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { logger } from '../util/logger.js';
+import { loadKnownSecrets, redactDeep, redactText } from '../util/redact.js';
 
 const inputSchema = {
   endpoint: z
@@ -25,7 +26,7 @@ const endpointPath: Record<string, string> = {
 export function registerReadTraefikConfig(server: McpServer, traefikUrl: string): void {
   server.tool(
     'traefik_read_config',
-    'Read Traefik configuration and HTTP routing data from the Traefik API.',
+    'Read Traefik configuration and HTTP routing data from the Traefik API. Secret values are masked.',
     inputSchema,
     async (args) => {
       try {
@@ -34,6 +35,7 @@ export function registerReadTraefikConfig(server: McpServer, traefikUrl: string)
 
         logger.debug(`traefik_read_config request: endpoint=${args.endpoint} url=${url.toString()}`);
 
+        const known = await loadKnownSecrets();
         const response = await fetch(url, {
           method: 'GET',
           headers: { Accept: 'application/json' },
@@ -42,13 +44,13 @@ export function registerReadTraefikConfig(server: McpServer, traefikUrl: string)
 
         if (!response.ok) {
           const body = await response.text();
-          const snippet = body.slice(0, 300);
+          const snippet = redactText(body, known).slice(0, 300);
           throw new Error(
             `Traefik API request failed (${response.status} ${response.statusText}): ${snippet}`,
           );
         }
 
-        const data = await response.json();
+        const data = redactDeep(await response.json(), known);
 
         return {
           content: [

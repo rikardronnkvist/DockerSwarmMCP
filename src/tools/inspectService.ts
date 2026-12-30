@@ -6,6 +6,7 @@
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { getDockerClient, assertSwarmManager } from '../docker/client.js';
+import { loadKnownSecrets, redactDeep, redactEnv } from '../util/redact.js';
 
 const inputSchema = {
   service: z.string().min(1).describe('Service name or ID'),
@@ -14,7 +15,7 @@ const inputSchema = {
 export function registerInspectService(server: McpServer): void {
   server.tool(
     'swarm_inspect_service',
-    'Inspect a Docker Swarm service. Returns a trimmed summary of spec, endpoint, mode, and update status.',
+    'Inspect a Docker Swarm service. Returns a trimmed summary of spec, endpoint, mode, and update status. Secret values are masked.',
     inputSchema,
     async (args) => {
       try {
@@ -23,6 +24,7 @@ export function registerInspectService(server: McpServer): void {
 
         const svc = docker.getService(args.service);
         const raw = await svc.inspect({});
+        const known = await loadKnownSecrets();
 
         // Build a human-friendly trimmed summary
         const spec = raw.Spec ?? {};
@@ -37,8 +39,8 @@ export function registerInspectService(server: McpServer): void {
           updatedAt: raw.UpdatedAt,
           mode: mode,
           image: containerSpec.Image,
-          env: containerSpec.Env,
-          labels: spec.Labels,
+          env: redactEnv(containerSpec.Env, known),
+          labels: redactDeep(spec.Labels, known),
           updateConfig: spec.UpdateConfig,
           rollbackConfig: spec.RollbackConfig,
           networks: spec.Networks,

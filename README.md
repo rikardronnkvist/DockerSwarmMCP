@@ -219,6 +219,8 @@ curl -s -X POST http://127.0.0.1:3000/mcp \
 | `READ_ONLY` | `true` | `true` = refuse all write operations (scale, etc.) |
 | `DOCKER_HOST` | *(socket)* | Override Docker endpoint, e.g. `tcp://192.168.1.1:2375` |
 | `TRAEFIK_URL` | *(unset)* | Base URL for Traefik API; when set, enables `traefik_read_config` |
+| `REDACT_EXTRA_NAMES` | *(empty)* | Comma-separated env/label/config names to always mask |
+| `REDACT_IGNORE_NAMES` | *(empty)* | Comma-separated names that are masked by mistake and should be shown |
 | `ENABLE_CONTAINER_EXEC` | `false` | `true` = enables `swarm_exec_container` tool (**⚠️ security sensitive**) |
 
 ### TLS / DOCKER_HOST
@@ -412,6 +414,18 @@ When `MCP_ALLOWED_ORIGINS` is set, the server rejects requests whose `Origin` he
 
 The SDK also automatically validates the `Host` header when binding to `127.0.0.1` or `localhost`.
 When binding to `0.0.0.0` for remote clients, set `MCP_ALLOWED_HOSTS` to include expected external hostname(s).
+
+### Secret redaction
+
+Output from `swarm_inspect_service`, `swarm_service_logs`, `traefik_read_config` and `swarm_exec_container` is redacted before it leaves the server. Names are kept and values are replaced with `[REDACTED]`:
+
+- values with a sensitive name (`*_PASSWORD`, `*_SECRET`, `*_TOKEN`, `*_KEY`, `OIDC_CLIENT_ID`, ...)
+- values that look like generated tokens, and credentials or tokens inside URLs
+- any secret found in a service's environment, wherever it shows up in logs, command output or Traefik config
+
+Tune it with `REDACT_EXTRA_NAMES` and `REDACT_IGNORE_NAMES`. There is no switch to turn it off.
+
+Known gaps: a secret with an ordinary name that looks like normal text is not detected, and secrets that are short (under 8 characters) or a single plain word are only masked next to their name. Redaction prevents accidental exposure; it does not stop a client with `swarm_exec_container` from deliberately encoding or reading secrets.
 
 ### READ_ONLY mode
 
