@@ -183,21 +183,19 @@ function redactAssignments(text: string): string {
   return out + text.slice(last);
 }
 
-/** Mask token-shaped path segments and query values in a URL. */
+/** Mask token-shaped path segments, query values and fragment parts in a URL. */
 function redactUrlTokens(url: string): string {
+  const [, path = '', query = '', fragment = ''] = /^([^?#]*)(\?[^#]*)?(#.*)?$/s.exec(url) ?? [];
   const mask = (part: string) => (looksLikeToken(decode(part)) ? MASK : part);
-  const start = url.indexOf('?');
-  const path = (start === -1 ? url : url.slice(0, start)).split(/([/#])/).map(mask).join('');
-  if (start === -1) return path;
-  const query = url
-    .slice(start + 1)
-    .split(/([&;#])/)
+  const maskParts = (text: string) => text.split(/([/?#&=;])/).map(mask).join('');
+  const maskedQuery = query
+    .split(/([?&;])/)
     .map(param => {
       const eq = param.indexOf('=');
       return param.slice(0, eq + 1) + mask(param.slice(eq + 1));
     })
     .join('');
-  return `${path}?${query}`;
+  return maskParts(path) + maskedQuery + maskParts(fragment);
 }
 
 /** Redact free text such as logs and command output. */
