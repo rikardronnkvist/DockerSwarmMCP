@@ -8,7 +8,7 @@ import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { getDockerClient } from '../docker/client.js';
 import { logger } from '../util/logger.js';
-import { loadKnownSecrets, redactText, secretsFromEnv } from '../util/redact.js';
+import { loadKnownSecrets, redactArgs, redactText, secretsFromEnv } from '../util/redact.js';
 
 const inputSchema = {
   containerIdOrName: z
@@ -53,9 +53,11 @@ export function registerExecContainerCommand(server: McpServer): void {
     'Execute a command inside a container. Disabled by default; enable via ENABLE_CONTAINER_EXEC environment variable. Secret values in the output are masked.',
     inputSchema,
     async (args) => {
+      const known: string[] = [];
       try {
         const docker = getDockerClient();
-        const known = await loadKnownSecrets();
+        known.push(...(await loadKnownSecrets()));
+
         // Get the container
         const container = docker.getContainer(args.containerIdOrName);
 
@@ -65,7 +67,7 @@ export function registerExecContainerCommand(server: McpServer): void {
           known.push(...secretsFromEnv(info.Config?.Env ?? []));
           known.sort((a, b) => b.length - a.length);
         } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
+          const message = redactText(err instanceof Error ? err.message : String(err), known);
           logger.warn(
             `exec_container_command: container not found or not accessible: ${args.containerIdOrName}`,
           );
@@ -81,7 +83,7 @@ export function registerExecContainerCommand(server: McpServer): void {
         }
 
         // Log only after the container's own secrets are known
-        const commandLine = redactText(formatCommandLine(args.command), known);
+        const commandLine = formatCommandLine(redactArgs(args.command, known));
 
         logger.debug(
           `exec_container_command request: container=${args.containerIdOrName} command=${commandLine}`,
@@ -172,7 +174,7 @@ export function registerExecContainerCommand(server: McpServer): void {
           ],
         };
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
+        const message = redactText(err instanceof Error ? err.message : String(err), known);
         logger.error(
           `exec_container_command failed: container=${args.containerIdOrName} error=${message}`,
         );

@@ -4,7 +4,7 @@ import type { AddressInfo } from 'node:net';
 import { test } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { MASK, isSensitiveName, redactDeep, redactEnv, redactText, secretsFromEnv } from '../src/util/redact.js';
+import { MASK, isSensitiveName, redactArgs, redactDeep, redactEnv, redactText, secretsFromEnv } from '../src/util/redact.js';
 
 // All values are made up
 const SECRET = 'Zk3vQ9xLr7TmB2wYp8Ns';
@@ -88,6 +88,34 @@ test('free text without a telling name', () => {
   ]) assert.equal(redactText(plain), plain);
 });
 
+test('digest, base64, URL query and numeric secrets', () => {
+  const hash = '0123456789abcdef'.repeat(2);
+  const cases: Array<[string, string]> = [
+    ['login "--password=ab cd" x', `login "--password=${MASK}" x`],
+    [`req Authorization: Digest username="alice", realm="a b", response="${hash}" 200`, `req Authorization: ${MASK} 200`],
+    [`GET https://x/?id=${hash}&ok=1`, `GET https://x/?id=${MASK}&ok=1`],
+    ['got Ab9Cd8Ef7G+Hi6Jk5Lm4N/Op3Qrs2Tuv ok', `got ${MASK} ok`],
+    [`- bob:my realm:${hash}`, `- bob:my realm:${MASK}`],
+    ['{"pin": 1234, "port": 80}', `{"pin": "${MASK}", "port": 80}`],
+  ];
+  for (const [input, expected] of cases) assert.equal(redactText(input), expected);
+  for (const plain of [
+    'see https://github.com/rikardronnkvist/DockerSwarmMCP/actions/runs/52730265561',
+    'open data/Media/Movies2024/TheMovie1080p/File01',
+  ]) assert.equal(redactText(plain), plain);
+  assert.deepEqual(
+    redactDeep({ pin: 1234, port: 80, digestAuth: { users: [`bob:realm:${hash}`] } }),
+    { pin: MASK, port: 80, digestAuth: { users: [MASK] } },
+  );
+});
+
+test('command arguments keep their boundaries', () => {
+  assert.deepEqual(
+    redactArgs(['login', '--password=ab cd', '--token', 'x y', '-u', 'bob', 'DB_PASS=a b', 'ls']),
+    ['login', `--password=${MASK}`, '--token', MASK, '-u', 'bob', `DB_PASS=${MASK}`, 'ls'],
+  );
+});
+
 test('labels and Traefik config', () => {
   const input = {
     'traefik.http.routers.my-token-app.rule': 'Host(`a.example.com`)',
@@ -132,10 +160,16 @@ test('tools return no secrets end to end', async () => {
       res.writeHead(code, { 'Content-Type': 'application/json' }).end(JSON.stringify(body));
     if (url.startsWith('/info')) json({ Swarm: { LocalNodeState: 'active', ControlAvailable: true } });
     else if (url.startsWith('/services/app/logs')) res.end(frame(`boot ${SECRET}\n`));
-    else if (url.startsWith('/services/app')) json(service);
+    else if (url.startsWith('/services/big/logs')) {
+      const line = `${'x'.repeat(99)}\n`;
+      // The 1 MB limit falls inside the secret
+      res.end(frame(`${line.repeat(9_999)}${'y'.repeat(82)} ${SECRET}\n`));
+    } else if (url.startsWith('/services/app')) json(service);
     else if (url.startsWith('/services')) json([service]);
     else if (url.startsWith('/api/')) json({ m: { x: SECRET } });
     else if (url.startsWith('/containers/c1/json')) json({ Config: { Env: [`C_SECRET=${containerSecret}`] } });
+    else if (url.startsWith('/containers/c2/json')) json({ Config: { Env: [`C_SECRET=${containerSecret}`] } });
+    else if (url.startsWith('/containers/c2/exec')) json({ message: `cannot run ${containerSecret}` }, 500);
     else if (url.startsWith('/containers/c1/exec')) json({ Id: 'e1' }, 201);
     else if (url.startsWith('/exec/e1/start')) res.end(frame(`${SECRET} ${containerSecret}\n`));
     else if (url.startsWith('/exec/e1/json')) json({ ExitCode: 0 });
@@ -168,6 +202,18 @@ test('tools return no secrets end to end', async () => {
       assert.ok(text.includes(MASK), name);
       assert.ok(!text.includes(SECRET) && !text.includes(containerSecret), name);
     }
+    const failed = await client.callTool({
+      name: 'swarm_exec_container',
+      arguments: { containerIdOrName: 'c2', command: ['ls'] },
+    });
+    assert.ok(failed.isError);
+    assert.ok(JSON.stringify(failed).includes(`cannot run ${MASK}`));
+
+    const big = JSON.stringify(
+      await client.callTool({ name: 'swarm_service_logs', arguments: { service: 'big' } }),
+    );
+    assert.ok(big.includes('Output truncated'));
+    assert.ok(!big.includes('yyy'), 'incomplete last line is dropped');
     await client.close();
   } finally {
     process.stderr.write = write;
