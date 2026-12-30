@@ -95,6 +95,8 @@ test('digest, base64, URL query and numeric secrets', () => {
     [`req Authorization: Digest username="alice", realm="a b", response="${hash}" 200`, `req Authorization: ${MASK}`],
     [`req: Authorization: Digest username = "alice", realm="a\\"b", response="${hash}"`, `req: Authorization: ${MASK}`],
     [`{"h":"Digest username=\\"alice\\", response=\\"${hash}\\""}`, `{"h":"Digest ${MASK}`],
+    [`bob:${'r'.repeat(300)}:${hash}`, `bob:${'r'.repeat(300)}:${MASK}`],
+    ['https://x/?id=abcdefgh123ijkl/MNOPQRST456UVWX/yzabcd789ef=&ok=1', `https://x/?id=${MASK}&ok=1`],
     [`bob:Bob's realm, north:${hash}`, `bob:Bob's realm, north:${MASK}`],
     [`GET https://x/?id=${hash}&ok=1`, `GET https://x/?id=${MASK}&ok=1`],
     ['got Ab9Cd8Ef7G+Hi6Jk5Lm4N/Op3Qrs2Tuv ok', `got ${MASK} ok`],
@@ -112,7 +114,16 @@ test('digest, base64, URL query and numeric secrets', () => {
   );
 });
 
+test('percent-encoded query tokens become known values', () => {
+  const hash = '0123456789abcdef'.repeat(2);
+  const known = secretsFromEnv([`A_URL=https://x/?id=%30${hash.slice(1)}`]);
+  assert.equal(redactText(`got ${hash}`, known), `got ${MASK}`);
+});
+
 test('command arguments keep their boundaries', () => {
+  assert.deepEqual(redactArgs(['echo', '--token', 'Bearer', 'abcdefghijklmnopqrst', 'ok']), [
+    'echo', '--token', MASK, MASK, 'ok',
+  ]);
   assert.deepEqual(
     redactArgs(['login', '--password=ab cd', '--token', 'x y', '-u', 'bob', 'DB_PASS=a b', 'ls']),
     ['login', `--password=${MASK}`, '--token', MASK, '-u', 'bob', `DB_PASS=${MASK}`, 'ls'],
