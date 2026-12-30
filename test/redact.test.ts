@@ -1,0 +1,152 @@
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { test } from 'node:test';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { MASK, isSensitiveName, redactDeep, redactEnv, redactText, secretsFromEnv } from '../src/util/redact.js';
+
+// All values are made up
+const SECRET = 'Zk3vQ9xLr7TmB2wYp8Ns';
+const UUID = '11111111-2222-3333-4444-555555555555';
+
+test('sensitive names', () => {
+  for (const n of [
+    'JWT_SIGNING_KEY', 'OIDC_CLIENT_ID', 'OIDC_CLIENT_SECRET', 'ALLOWED_SUBJECTS', 'DB_PASS',
+    'POSTGRES_PASSWORD', 'PGPASSWORD', 'RADARR_API_KEY', 'crowdsecLapiKey', 'X-Api-Key',
+    'WIREGUARD_PRIVATE_KEY', 'INLEED_TOKEN_DNS', 'HEALTHCHECKS_API_KEY_RO', 'COOKIE_SECRET',
+  ]) assert.ok(isSensitiveName(n), n);
+  for (const n of [
+    'BACKEND_URL', 'KEYCLOAK_HOST', 'PORT', 'TZ', 'PWD', 'GATEWAY_NAME', 'ALLOW_TOOLS',
+    'authResponseHeaders', 'MONKEY', 'BYPASS',
+  ]) assert.ok(!isSensitiveName(n), n);
+});
+
+test('env: masks secrets, keeps configuration readable', () => {
+  const keep = [
+    'TZ=Europe/Stockholm', 'BACKEND_URL=http://patch-tuesday-mcp:8000/mcp', 'PORT=8000',
+    'OIDC_CONFIG_URL=https://auth.example.com/application/o/x/.well-known/openid-configuration',
+    'DB_PASSWORD_FILE=/run/secrets/db', 'TOKEN_AUTH=true', 'CONFIG=/mnt/gluster01/alloy/Config01.alloy',
+    'API_KEY=', 'NOVALUE',
+  ];
+  assert.deepEqual(redactEnv(keep), keep);
+  assert.deepEqual(
+    redactEnv([
+      `PG_PASS=a=b c`, `ODDLY_NAMED=${SECRET}`, `DATABASE_URL=postgres://u:p@ss@db:5432/x`,
+      `PING=https://hc.example.com/ping/${UUID}`,
+    ]),
+    [
+      `PG_PASS=${MASK}`, `ODDLY_NAMED=${MASK}`, `DATABASE_URL=postgres://${MASK}@db:5432/x`,
+      `PING=https://hc.example.com/ping/${MASK}`,
+    ],
+  );
+});
+
+test('known values are masked in bare text, plain words are not', () => {
+  const known = secretsFromEnv([`X_TOKEN=abc123/def+45`, 'DB_PASS=teslamate']);
+  assert.equal(redactText('got abc123/def+45 and abc123%2Fdef%2B45', known), `got ${MASK} and ${MASK}`);
+  assert.equal(redactText('service teslamate started', known), 'service teslamate started');
+});
+
+test('text patterns', () => {
+  const cases: Array<[string, string]> = [
+    ['url=http://x/?token=hunter2', `url=http://x/?token=${MASK}`],
+    ['password="two words" ok=1', `password=${MASK} ok=1`],
+    ['{"apiKey": "hunter2", "a": "b"}', `{"apiKey": "${MASK}", "a": "b"}`],
+    ['  password: hunter2\n  user: bob', `  password: ${MASK}\n  user: bob`],
+    ['Authorization: Bearer abc123def456', `Authorization: ${MASK}`],
+    ['sent Bearer abc123def456', `sent Bearer ${MASK}`],
+    ['basic authentication enabled', 'basic authentication enabled'],
+    ['a -----BEGIN PRIVATE KEY-----\nMII\n-----END PRIVATE KEY----- b', `a ${MASK} b`],
+  ];
+  for (const [input, expected] of cases) assert.equal(redactText(input), expected);
+});
+
+test('labels and Traefik config', () => {
+  const input = {
+    'traefik.http.routers.my-token-app.rule': 'Host(`a.example.com`)',
+    'traefik.http.middlewares.a.basicauth.users': 'admin:$apr1$x$y',
+    'homepage.widget.key': 'hunter2',
+    plugin: { bouncer: { crowdsecLapiKey: 'hunter2', enabled: true } },
+    loadBalancer: { passHostHeader: true },
+  };
+  assert.deepEqual(redactDeep(input), {
+    ...input,
+    'traefik.http.middlewares.a.basicauth.users': MASK,
+    'homepage.widget.key': MASK,
+    plugin: { bouncer: { crowdsecLapiKey: MASK, enabled: true } },
+  });
+});
+
+test('1 MB of text is handled quickly', () => {
+  const start = Date.now();
+  redactText('a-b.c_d'.repeat(150_000), [SECRET]);
+  assert.ok(Date.now() - start < 5_000);
+});
+
+test('tools return no secrets end to end', async () => {
+  const frame = (s: string) => {
+    const head = Buffer.alloc(8);
+    head[0] = 1;
+    head.writeUInt32BE(Buffer.byteLength(s), 4);
+    return Buffer.concat([head, Buffer.from(s)]);
+  };
+  const service = {
+    ID: 'svc1',
+    Spec: {
+      Name: 'app',
+      Labels: { note: `uses ${SECRET}` },
+      TaskTemplate: { ContainerSpec: { Image: 'app:1', Env: [`APP_KEY=${SECRET}`, 'PORT=80'] } },
+    },
+  };
+  const containerSecret = 'Container-0nly-Secret';
+  const fake = http.createServer((req, res) => {
+    const url = (req.url ?? '').replace(/^\/v[\d.]+/, '');
+    const json = (body: unknown, code = 200) =>
+      res.writeHead(code, { 'Content-Type': 'application/json' }).end(JSON.stringify(body));
+    if (url.startsWith('/info')) json({ Swarm: { LocalNodeState: 'active', ControlAvailable: true } });
+    else if (url.startsWith('/services/app/logs')) res.end(frame(`boot ${SECRET}\n`));
+    else if (url.startsWith('/services/app')) json(service);
+    else if (url.startsWith('/services')) json([service]);
+    else if (url.startsWith('/api/')) json({ m: { x: SECRET } });
+    else if (url.startsWith('/containers/c1/json')) json({ Config: { Env: [`C_SECRET=${containerSecret}`] } });
+    else if (url.startsWith('/containers/c1/exec')) json({ Id: 'e1' }, 201);
+    else if (url.startsWith('/exec/e1/start')) res.end(frame(`${SECRET} ${containerSecret}\n`));
+    else if (url.startsWith('/exec/e1/json')) json({ ExitCode: 0 });
+    else json({ message: `unexpected ${url}` }, 404);
+  });
+  await new Promise<void>(r => fake.listen(0, '127.0.0.1', r));
+  const port = (fake.address() as AddressInfo).port;
+  process.env['DOCKER_HOST'] = `tcp://127.0.0.1:${port}`;
+  process.env['TRAEFIK_URL'] = `http://127.0.0.1:${port}`;
+  process.env['ENABLE_CONTAINER_EXEC'] = 'true';
+
+  const stderr: string[] = [];
+  const write = process.stderr.write;
+  process.stderr.write = ((s: string) => (stderr.push(String(s)), true)) as typeof write;
+  try {
+    const { createMcpServer } = await import('../src/mcp/server.js');
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test', version: '1' });
+    await createMcpServer().connect(a);
+    await client.connect(b);
+    for (const [name, args] of [
+      ['swarm_inspect_service', { service: 'app' }],
+      ['swarm_service_logs', { service: 'app' }],
+      ['traefik_read_config', {}],
+      ['swarm_exec_container', { containerIdOrName: 'c1', command: ['echo', SECRET] }],
+    ] as const) {
+      const result = await client.callTool({ name, arguments: args });
+      const text = JSON.stringify(result);
+      assert.ok(!result.isError, `${name}: ${text}`);
+      assert.ok(text.includes(MASK), name);
+      assert.ok(!text.includes(SECRET) && !text.includes(containerSecret), name);
+    }
+    await client.close();
+  } finally {
+    process.stderr.write = write;
+    fake.closeAllConnections();
+    fake.close();
+  }
+  assert.ok(!stderr.join('').includes(SECRET), 'server log');
+});

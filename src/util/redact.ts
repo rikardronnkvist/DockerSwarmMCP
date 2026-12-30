@@ -1,0 +1,209 @@
+/**
+ * Secret redaction for tool output.
+ *
+ * Three layers, because no single one is enough:
+ *  1. Names  – values whose key looks sensitive (PASSWORD, *_KEY, OIDC_CLIENT_ID, ...)
+ *  2. Shape  – values that look like generated tokens, whatever they are called
+ *  3. Values – secrets found in any service's env are masked wherever they show up
+ *              (logs, exec output, Traefik config)
+ */
+
+import { getDockerClient } from '../docker/client.js';
+
+export const MASK = '[REDACTED]';
+
+/** Matched anywhere in the name once separators are removed and it is lowercased. */
+const SENSITIVE_SUBSTRINGS = [
+  'password', 'passwd', 'passphrase', 'secret', 'token', 'apikey', 'privatekey',
+  'credential', 'webhook', 'clientid', 'allowedsubjects',
+];
+
+/** Matched as a whole word, so KEY matches API_KEY but not KEYCLOAK_HOST. */
+const SENSITIVE_WORDS = new Set([
+  'pass', 'pwd', 'pw', 'key', 'keys', 'pin', 'salt', 'dsn', 'jwt', 'cookie', 'authorization',
+]);
+
+function nameList(variable: string): Set<string> {
+  return new Set(
+    (process.env[variable] ?? '')
+      .split(',')
+      .map(n => n.trim().toLowerCase())
+      .filter(Boolean),
+  );
+}
+
+const alwaysMask = nameList('REDACT_EXTRA_NAMES');
+const neverMask = nameList('REDACT_IGNORE_NAMES');
+
+export function isSensitiveName(name: string): boolean {
+  const lower = name.toLowerCase();
+  if (alwaysMask.has(lower)) return true;
+  // PWD/OLDPWD are the shell's working directory
+  if (neverMask.has(lower) || name === 'PWD' || name === 'OLDPWD') return false;
+
+  const words = name
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+  const joined = words.join('');
+
+  return (
+    SENSITIVE_SUBSTRINGS.some(s => joined.includes(s)) ||
+    words.some(w => SENSITIVE_WORDS.has(w)) ||
+    words[words.length - 1] === 'auth'
+  );
+}
+
+/** Values that carry no secret even under a sensitive name. */
+function isHarmless(name: string, value: string): boolean {
+  if (/^(true|false|yes|no|on|off|null|none)?$/i.test(value)) return true;
+  // Docker secrets convention: FOO_FILE=/run/secrets/foo
+  return /file$/i.test(name) && value.startsWith('/');
+}
+
+function looksLikeToken(value: string): boolean {
+  if (/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value)) return true; // UUID
+  if (/^[a-z]{4}(-[a-z]{4}){3}$/.test(value)) return true; // Apple app-specific password
+  if (/\$(apr1|2[aby]|5|6)\$|\{SHA\}/.test(value)) return true; // htpasswd hash
+  if (value.startsWith('/') || !/^[\w+/=.~-]{20,}$/.test(value)) return false;
+  if (!/\d/.test(value)) return false;
+  return (/[a-z]/.test(value) && /[A-Z]/.test(value)) || /^[a-z0-9]{24,}$/i.test(value);
+}
+
+/** Secret parts of a value that should otherwise stay readable, e.g. a URL. */
+function secretUrlParts(value: string): string[] {
+  const match = /^[a-z][a-z0-9+.-]*:\/\/(?:([^\s/]*)@)?[^\s/]*([^\s?#]*)/i.exec(value);
+  if (!match) return [];
+  const [, userInfo = '', path = ''] = match;
+  const colon = userInfo.indexOf(':');
+  const password = colon === -1 ? userInfo : userInfo.slice(colon + 1);
+  return [password, ...path.split('/').filter(looksLikeToken)].filter(Boolean);
+}
+
+function splitEnv(entry: string): [string, string] {
+  const i = entry.indexOf('=');
+  return i === -1 ? [entry, ''] : [entry.slice(0, i), entry.slice(i + 1)];
+}
+
+/** Extract the secret values from a list of NAME=value entries. */
+export function secretsFromEnv(env: readonly string[]): string[] {
+  const found = new Set<string>();
+  for (const entry of env) {
+    const [name, value] = splitEnv(entry);
+    if (neverMask.has(name.toLowerCase()) || isHarmless(name, value)) continue;
+    const secrets =
+      isSensitiveName(name) || looksLikeToken(value) ? [value] : secretUrlParts(value);
+    for (const secret of secrets) {
+      // Short or plain-word values ("teslamate") would also mask ordinary text
+      if (secret.length < 8 || (/^[a-z]+$/i.test(secret) && secret.length < 16)) continue;
+      found.add(secret);
+      found.add(encodeURIComponent(secret));
+    }
+  }
+  // Longest first, so a secret containing another one is masked completely
+  return [...found].sort((a, b) => b.length - a.length);
+}
+
+interface SpecWithEnv {
+  TaskTemplate?: { ContainerSpec?: { Env?: string[] } };
+}
+
+/**
+ * Secret values used by any Swarm service, including each service's previous spec
+ * so recently rotated values are still masked in old logs.
+ * Errors propagate on purpose: no redaction list means no output.
+ */
+export async function loadKnownSecrets(): Promise<string[]> {
+  const services = await getDockerClient().listServices();
+  return secretsFromEnv(
+    services.flatMap(svc => {
+      const { Spec, PreviousSpec } = svc as { Spec?: SpecWithEnv; PreviousSpec?: SpecWithEnv };
+      return [Spec, PreviousSpec].flatMap(s => s?.TaskTemplate?.ContainerSpec?.Env ?? []);
+    }),
+  );
+}
+
+/** Mask NAME=value where NAME is sensitive. */
+function redactAssignments(text: string): string {
+  const assignment = /([\w.-]{1,80})=/g;
+  const valueAt = /"(?:[^"\\]|\\.)*"|'[^']*'|\S+/y;
+  let out = '';
+  let last = 0;
+  for (let m = assignment.exec(text); m; m = assignment.exec(text)) {
+    const name = m[1] ?? '';
+    if (!isSensitiveName(name)) continue;
+    valueAt.lastIndex = assignment.lastIndex;
+    const value = valueAt.exec(text)?.[0];
+    if (!value || isHarmless(name, value)) continue;
+    out += text.slice(last, assignment.lastIndex) + MASK;
+    last = assignment.lastIndex = valueAt.lastIndex;
+  }
+  return out + text.slice(last);
+}
+
+/** Redact free text such as logs and command output. */
+export function redactText(text: string, known: readonly string[] = []): string {
+  let out = text;
+  for (const secret of known) out = out.replaceAll(secret, MASK);
+
+  out = out
+    .replace(
+      /-----BEGIN ([A-Z ]*PRIVATE KEY)-----[\s\S]*?(?:-----END \1-----|$)/g,
+      MASK,
+    )
+    .replace(/\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]*/g, MASK) // JWT
+    .replace(/\b(Bearer|Basic)\s+(?=\S*\d)[\w.~+/=-]{8,}/gi, `$1 ${MASK}`)
+    .replace(/\b([a-z][a-z0-9+.-]{1,20}:\/\/)[^\s/"']*@/gi, `$1${MASK}@`)
+    // "name": "value"
+    .replace(/"([\w.-]{1,80})"(\s*:\s*)"((?:[^"\\]|\\.)*)"/g, (all, name, sep, value) =>
+      isSensitiveName(name) && !isHarmless(name, value) ? `"${name}"${sep}"${MASK}"` : all,
+    )
+    // name: value on its own line (YAML, HTTP headers)
+    .replace(/^([ \t-]*["']?)([\w.-]{1,80})(["']?:[ \t]+)(\S.*)$/gm, (all, pre, name, sep, value) =>
+      isSensitiveName(name) && !isHarmless(name, value) && !/^[[{]/.test(value)
+        ? `${pre}${name}${sep}${MASK}`
+        : all,
+    );
+
+  return redactAssignments(out);
+}
+
+function redactValue(name: string, value: string, known: readonly string[]): string {
+  if (neverMask.has(name.toLowerCase()) || isHarmless(name, value)) return value;
+  if (isSensitiveName(name) || looksLikeToken(value)) return MASK;
+  let out = value;
+  for (const part of secretUrlParts(value)) out = out.replaceAll(part, MASK);
+  return redactText(out, known);
+}
+
+/** Redact NAME=value entries; names are always kept. */
+export function redactEnv(
+  env: readonly string[] | undefined,
+  known: readonly string[] = [],
+): string[] | undefined {
+  return env?.map(entry => {
+    if (!entry.includes('=')) return entry;
+    const [name, value] = splitEnv(entry);
+    return `${name}=${redactValue(name, value, known)}`;
+  });
+}
+
+/**
+ * Redact every string in a JSON-like structure, using the nearest key as its name.
+ * Only the last part of a dotted key counts, so a Traefik router called
+ * "my-token-app" does not hide its own routing labels.
+ */
+export function redactDeep(value: unknown, known: readonly string[] = [], key = ''): unknown {
+  if (typeof value === 'string') return redactValue(key, value, known);
+  if (Array.isArray(value)) return value.map(v => redactDeep(v, known, key));
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value).map(([k, v]) => [
+        k,
+        redactDeep(v, known, k.slice(k.lastIndexOf('.') + 1)),
+      ]),
+    );
+  }
+  return value;
+}

@@ -8,6 +8,7 @@ import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { getDockerClient } from '../docker/client.js';
 import { logger } from '../util/logger.js';
+import { loadKnownSecrets, redactText, secretsFromEnv } from '../util/redact.js';
 
 const inputSchema = {
   containerIdOrName: z
@@ -49,15 +50,16 @@ function formatCommandLine(command: string[]): string {
 export function registerExecContainerCommand(server: McpServer): void {
   server.tool(
     'swarm_exec_container',
-    'Execute a command inside a container. Disabled by default; enable via ENABLE_CONTAINER_EXEC environment variable.',
+    'Execute a command inside a container. Disabled by default; enable via ENABLE_CONTAINER_EXEC environment variable. Secret values in the output are masked.',
     inputSchema,
     async (args) => {
       try {
         const docker = getDockerClient();
-        const commandLine = formatCommandLine(args.command);
+        const known = await loadKnownSecrets();
+        const commandLine = redactText(formatCommandLine(args.command), known);
 
         logger.debug(
-          `exec_container_command request: container=${args.containerIdOrName} command=${JSON.stringify(args.command)}`,
+          `exec_container_command request: container=${args.containerIdOrName} command=${commandLine}`,
         );
         logger.info(
           `exec_container_command running: container=${args.containerIdOrName} command=${commandLine}`,
@@ -68,7 +70,9 @@ export function registerExecContainerCommand(server: McpServer): void {
 
         // Verify the container exists by inspecting it
         try {
-          await container.inspect();
+          const info = await container.inspect();
+          known.push(...secretsFromEnv(info.Config?.Env ?? []));
+          known.sort((a, b) => b.length - a.length);
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
           logger.warn(
@@ -154,8 +158,8 @@ export function registerExecContainerCommand(server: McpServer): void {
 
         const result: ExecOutput = {
           exitCode,
-          stdout,
-          stderr,
+          stdout: redactText(stdout, known),
+          stderr: redactText(stderr, known),
         };
 
         return {

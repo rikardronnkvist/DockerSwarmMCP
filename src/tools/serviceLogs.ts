@@ -6,6 +6,7 @@
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { getDockerClient, assertSwarmManager } from '../docker/client.js';
+import { loadKnownSecrets, redactText } from '../util/redact.js';
 import type stream from 'node:stream';
 import { logger } from '../util/logger.js';
 
@@ -169,12 +170,13 @@ function demuxDockerStream(buf: Buffer): string {
 export function registerServiceLogs(server: McpServer): void {
   server.tool(
     'swarm_service_logs',
-    'Fetch logs from a Docker Swarm service. Returns up to 1 MB of log text.',
+    'Fetch logs from a Docker Swarm service. Returns up to 1 MB of log text. Secret values are masked.',
     inputSchema,
     async (args) => {
       try {
         await assertSwarmManager();
         const docker = getDockerClient();
+        const known = await loadKnownSecrets();
 
         const svc = docker.getService(args.service);
         const since = Math.floor(Date.now() / 1000) - args.sinceSeconds;
@@ -202,7 +204,7 @@ export function registerServiceLogs(server: McpServer): void {
           `swarm_service_logs bytes: service=${args.service} bytes=${data.length} truncated=${truncated}`,
         );
 
-        const text = demuxDockerStream(data);
+        const text = redactText(demuxDockerStream(data), known);
         logger.debug(
           `swarm_service_logs decoded: service=${args.service} textLength=${text.length}`,
         );
