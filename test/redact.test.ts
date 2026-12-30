@@ -62,6 +62,32 @@ test('text patterns', () => {
   for (const [input, expected] of cases) assert.equal(redactText(input), expected);
 });
 
+test('secrets inside URLs become known values', () => {
+  const known = secretsFromEnv([
+    'BACKEND_URL=https://example.com?token=Query-0nly%2FSecret&page=2',
+    'DATABASE_DSN=postgres://alice:Correct-Password-123@db/app',
+  ]);
+  assert.equal(redactText('q Query-0nly/Secret p Correct-Password-123', known), `q ${MASK} p ${MASK}`);
+});
+
+test('free text without a telling name', () => {
+  const cases: Array<[string, string]> = [
+    ['login --password hunter2 --user bob', `login --password ${MASK} --user bob`],
+    ['login --password "a b" x', `login --password ${MASK} x`],
+    [`got ${SECRET}`, `got ${MASK}`],
+    [`GET https://hc.example.com/ping/${UUID}?a=1`, `GET https://hc.example.com/ping/${MASK}?a=1`],
+    ['TZ=x\nDB_PASS=ab cd\nPORT=1', `TZ=x\nDB_PASS=${MASK}\nPORT=1`],
+    ['request Authorization: Basic dXNlcjpwYXNz', `request Authorization: ${MASK}`],
+    ['sent Basic dXNlcjpwYXNz', `sent Basic ${MASK}`],
+    ['sent Bearer abcdefghijklmnopqrst', `sent Bearer ${MASK}`],
+  ];
+  for (const [input, expected] of cases) assert.equal(redactText(input), expected);
+  for (const plain of [
+    `container ${'0a1b2c3d'.repeat(8)} started`, `request ${UUID} done`, `image@sha256:${'ab12'.repeat(16)}`,
+    'OAuth2AuthenticationProvider ready', 'Bearer authentication required', '2026-12-30T10:05:05.123Z ok',
+  ]) assert.equal(redactText(plain), plain);
+});
+
 test('labels and Traefik config', () => {
   const input = {
     'traefik.http.routers.my-token-app.rule': 'Host(`a.example.com`)',
@@ -134,7 +160,7 @@ test('tools return no secrets end to end', async () => {
       ['swarm_inspect_service', { service: 'app' }],
       ['swarm_service_logs', { service: 'app' }],
       ['traefik_read_config', {}],
-      ['swarm_exec_container', { containerIdOrName: 'c1', command: ['echo', SECRET] }],
+      ['swarm_exec_container', { containerIdOrName: 'c1', command: ['echo', SECRET, containerSecret] }],
     ] as const) {
       const result = await client.callTool({ name, arguments: args });
       const text = JSON.stringify(result);
@@ -148,5 +174,7 @@ test('tools return no secrets end to end', async () => {
     fake.closeAllConnections();
     fake.close();
   }
-  assert.ok(!stderr.join('').includes(SECRET), 'server log');
+  const log = stderr.join('');
+  assert.ok(log.includes('exec_container_command running'), 'command is logged');
+  assert.ok(!log.includes(SECRET) && !log.includes(containerSecret), 'server log');
 });

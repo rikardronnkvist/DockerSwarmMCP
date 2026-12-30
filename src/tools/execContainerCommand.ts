@@ -56,15 +56,6 @@ export function registerExecContainerCommand(server: McpServer): void {
       try {
         const docker = getDockerClient();
         const known = await loadKnownSecrets();
-        const commandLine = redactText(formatCommandLine(args.command), known);
-
-        logger.debug(
-          `exec_container_command request: container=${args.containerIdOrName} command=${commandLine}`,
-        );
-        logger.info(
-          `exec_container_command running: container=${args.containerIdOrName} command=${commandLine}`,
-        );
-
         // Get the container
         const container = docker.getContainer(args.containerIdOrName);
 
@@ -88,6 +79,16 @@ export function registerExecContainerCommand(server: McpServer): void {
             isError: true,
           };
         }
+
+        // Log only after the container's own secrets are known
+        const commandLine = redactText(formatCommandLine(args.command), known);
+
+        logger.debug(
+          `exec_container_command request: container=${args.containerIdOrName} command=${commandLine}`,
+        );
+        logger.info(
+          `exec_container_command running: container=${args.containerIdOrName} command=${commandLine}`,
+        );
 
         // Create the exec instance
         const exec = await container.exec({
